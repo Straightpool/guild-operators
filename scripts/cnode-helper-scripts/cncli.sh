@@ -233,6 +233,26 @@ cncliSync() {
 
 #################################
 
+cncliWriteSchedule() {
+  local epoch=$1 sql error delay
+  sql=$(cat) || return 1
+  for delay in 0 2 5 10; do
+    if (( delay > 0 )); then
+      echo "WARN: SQLite lock saving epoch ${epoch}, retrying in ${delay}s" >&2
+      sleep "${delay}" || return 1
+    fi
+    if error=$(sqlite3 -bail -cmd ".timeout 10000" "${BLOCKLOG_DB}" 2>&1 <<< "${sql}"); then
+      return 0
+    fi
+    echo "${error}" >&2
+    case ${error} in
+      *"database is locked"*|*"database table is locked"*|*"database schema is locked"*|*"database is busy"*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
 cncliLeaderlog() {
   echo "~ CNCLI Leaderlog started ~"
   createBlocklogDB || exit 1 # create db if needed
@@ -296,18 +316,27 @@ cncliLeaderlog() {
       max_performance=$(jq -r '.maxPerformance //0' <<< "${cncli_leaderlog}")
       active_stake=$(jq -r '.activeStake //0' <<< "${cncli_leaderlog}")
       total_active_stake=$(jq -r '.totalActiveStake //0' <<< "${cncli_leaderlog}")
-      sqlite3 ${BLOCKLOG_DB} <<-EOF
+      assigned_slots=$(jq -ce '.assignedSlots | arrays' <<< "${cncli_leaderlog}") || return 1
+      if ! cncliWriteSchedule "${curr_epoch}" <<-EOF
+				BEGIN IMMEDIATE;
 				UPDATE OR IGNORE epochdata SET epoch_nonce = '${epoch_nonce}', sigma = '${sigma}', d = ${d}, epoch_slots_ideal = ${epoch_slots_ideal}, max_performance = ${max_performance}, active_stake = '${active_stake}', total_active_stake = '${total_active_stake}'
 				WHERE epoch = ${curr_epoch} AND pool_id = '${pool_id}';
 				INSERT OR IGNORE INTO epochdata (epoch, epoch_nonce, pool_id, sigma, d, epoch_slots_ideal, max_performance, active_stake, total_active_stake)
 				VALUES (${curr_epoch}, '${epoch_nonce}', '${pool_id}', '${sigma}', ${d}, ${epoch_slots_ideal}, ${max_performance}, '${active_stake}', '${total_active_stake}');
+				INSERT INTO blocklog (slot,at,slot_in_epoch,epoch,status)
+				SELECT json_extract(value,'$.slot'), json_extract(value,'$.at'), json_extract(value,'$.slotInEpoch'), ${curr_epoch}, 'leader'
+				FROM json_each('${assigned_slots//\'/\'\'}') WHERE true ON CONFLICT(slot) DO NOTHING;
+				COMMIT;
 				EOF
+      then
+        echo "ERROR: could not save leader schedule for epoch ${curr_epoch}" >&2
+        return 1
+      fi
       block_cnt=0
       while read -r assigned_slot; do
         block_slot=$(jq -r '.slot' <<< "${assigned_slot}")
         block_at=$(jq -r '.at' <<< "${assigned_slot}")
         block_slot_in_epoch=$(jq -r '.slotInEpoch' <<< "${assigned_slot}")
-        sqlite3 "${BLOCKLOG_DB}" "INSERT OR IGNORE INTO blocklog (slot,at,slot_in_epoch,epoch,status) values (${block_slot},'${block_at}',${block_slot_in_epoch},${curr_epoch},'leader');"
         echo "LEADER: slot[${block_slot}] slotInEpoch[${block_slot_in_epoch}] at[${block_at}]"
         ((block_cnt++))
       done < <(jq -c '.assignedSlots[]' <<< "${cncli_leaderlog}" 2>/dev/null)
@@ -361,18 +390,28 @@ cncliLeaderlog() {
         max_performance=$(jq -r '.maxPerformance //0' <<< "${cncli_leaderlog}")
         active_stake=$(jq -r '.activeStake //0' <<< "${cncli_leaderlog}")
         total_active_stake=$(jq -r '.totalActiveStake //0' <<< "${cncli_leaderlog}")
-        sqlite3 ${BLOCKLOG_DB} <<-EOF
+        assigned_slots=$(jq -ce '.assignedSlots | arrays' <<< "${cncli_leaderlog}") || return 1
+        if ! cncliWriteSchedule "${next_epoch}" <<-EOF
+					BEGIN IMMEDIATE;
 					UPDATE OR IGNORE epochdata SET epoch_nonce = '${epoch_nonce}', sigma = '${sigma}', d = ${d}, epoch_slots_ideal = ${epoch_slots_ideal}, max_performance = ${max_performance}, active_stake = '${active_stake}', total_active_stake = '${total_active_stake}'
 					WHERE epoch = ${next_epoch} AND pool_id = '${pool_id}';
 					INSERT OR IGNORE INTO epochdata (epoch, epoch_nonce, pool_id, sigma, d, epoch_slots_ideal, max_performance, active_stake, total_active_stake)
 					VALUES (${next_epoch}, '${epoch_nonce}', '${pool_id}', '${sigma}', ${d}, ${epoch_slots_ideal}, ${max_performance}, '${active_stake}', '${total_active_stake}');
+					INSERT INTO blocklog (slot,at,slot_in_epoch,epoch,status)
+					SELECT json_extract(value,'$.slot'), json_extract(value,'$.at'), json_extract(value,'$.slotInEpoch'), ${next_epoch}, 'leader'
+					FROM json_each('${assigned_slots//\'/\'\'}') WHERE true ON CONFLICT(slot) DO NOTHING;
+					COMMIT;
 					EOF
+        then
+          echo "ERROR: could not save leader schedule for epoch ${next_epoch}" >&2
+          [[ -t 1 || ${subarg} = force ]] && return 1
+          continue
+        fi
         block_cnt=0
         while read -r assigned_slot; do
           block_slot=$(jq -r '.slot' <<< "${assigned_slot}")
           block_at=$(jq -r '.at' <<< "${assigned_slot}")
           block_slot_in_epoch=$(jq -r '.slotInEpoch' <<< "${assigned_slot}")
-          sqlite3 "${BLOCKLOG_DB}" "INSERT OR IGNORE INTO blocklog (slot,at,slot_in_epoch,epoch,status) values (${block_slot},'${block_at}',${block_slot_in_epoch},${next_epoch},'leader');"
           echo "LEADER: slot[${block_slot}] slotInEpoch[${block_slot_in_epoch}] at[${block_at}]"
           ((block_cnt++))
         done < <(jq -c '.assignedSlots[]' <<< "${cncli_leaderlog}" 2>/dev/null)
